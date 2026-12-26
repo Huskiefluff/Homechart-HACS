@@ -1,5 +1,6 @@
 """Test the to-do lists and calendars."""
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 import pytest
 
 from .conftest import ANN, BOB, PROJECT, event, rule, task
@@ -242,3 +243,33 @@ async def test_repeating_events(hass, server, load) -> None:
     state = hass.states.get(calendar)
     assert (state.state, state.attributes["message"]) == ("off", "Pills")
     assert state.attributes["start_time"] == "2026-12-26 18:00:00"
+
+
+async def test_list_names(hass, server, load) -> None:
+    """Test that a list shows its own name only, also after an update of v1.1.0."""
+    entry = await load()
+    garden = "todo.homechart_household_project_garden"
+    registry = er.async_get(hass)
+    household = next(
+        d
+        for d in dr.async_entries_for_config_entry(dr.async_get(hass), "ENTRY")
+        if d.name == "Homechart Household"
+    )
+    # As v1.1.0 left them
+    registry.async_update_entity(
+        garden, device_id=household.id, original_name="Project: Garden"
+    )
+    registry.async_update_entity(
+        ALL, device_id=household.id, new_entity_id="todo.my_own_id"
+    )
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    names = {s.entity_id: s.name for s in hass.states.async_all("todo")}
+    assert names == {
+        garden: "Garden",
+        "todo.my_own_id": "All tasks",
+        MINE: "Homechart: Ann Tasks",
+        "todo.homechart_bob_tasks": "Homechart: Bob Tasks",
+    }
+    assert registry.async_get(garden).device_id is None

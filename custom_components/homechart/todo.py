@@ -14,6 +14,7 @@ from homeassistant.components.todo import (
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import slugify
 
 from .api import (
     HomechartApiError,
@@ -68,11 +69,18 @@ class HomechartTodoList(HomechartEntity[HomechartTaskCoordinator], TodoListEntit
         self._api = entry.runtime_data.api
         self._project = project
         if project:
-            self._attr_name = f"Project: {project.name}"
+            self._attr_name = project.name
             self._attr_unique_id = f"{entry.entry_id}_project_{project.id}"
+            object_id = f"project_{project.name}"
         else:
-            self._attr_name = "Tasks" if member else "All Tasks"
+            self._attr_name = "Tasks" if member else "All tasks"
             self._attr_unique_id = f"{self._unique_prefix}_tasks"
+            object_id = "all_tasks"
+        if not member:
+            # Home Assistant puts the name of the device in front, which leaves no
+            # room for the name of the list. So these are not on a device.
+            self._attr_device_info = None
+            self.entity_id = f"todo.homechart_household_{slugify(object_id)}"
 
     @property
     def todo_items(self) -> list[TodoItem]:

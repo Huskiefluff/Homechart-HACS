@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.1
+
+### Changed
+
+- Project lists show only their own name, like "Garden" instead of "Homechart Household Project: Garden", so you can tell them apart in the to-do menu. The household list is "All tasks".
+- These lists are no longer on the "Homechart Household" device. Their entity IDs stay, so automations and dashboards keep working. If a voice assistant uses these lists, use the new names.
+
 ## 1.1.0
 
 Requires Home Assistant 2026.10 or newer. Your entities, their names and their history stay.
