@@ -17,17 +17,24 @@
           "api_key": "Session ID:Token",
           "url": "Homechart URL (for self-hosted)"
         }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to Homechart again",
+        "description": "Homechart no longer accepts this session. In Homechart, go to Settings > Sessions > click +Add. Copy both the session ID and TOKEN shown. Enter them as: ID:TOKEN",
+        "data": {
+          "api_key": "Session ID:Token"
+        }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect to Homechart",
-      "invalid_auth": "Invalid API key",
+      "invalid_auth": "Homechart does not know this session. Check the ID and token.",
       "unknown": "Unexpected error"
     },
     "abort": {
       "already_configured": "This Homechart account is already configured",
       "reconfigure_successful": "Configuration updated successfully",
-      "reconfigure_failed": "Reconfiguration failed"
+      "reauth_successful": "Signed in to Homechart again"
     }
   },
   "options": {
@@ -96,7 +103,7 @@
         },
         "date_end": {
           "name": "End Date",
-          "description": "The end date (YYYY-MM-DD)"
+          "description": "The last day, for events of more than one day (YYYY-MM-DD)"
         },
         "time_start": {
           "name": "Start Time",
@@ -104,7 +111,7 @@
         },
         "duration": {
           "name": "Duration",
-          "description": "Duration in minutes"
+          "description": "Duration in minutes, 60 if not given"
         },
         "details": {
           "name": "Details",

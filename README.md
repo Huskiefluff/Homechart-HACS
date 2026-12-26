@@ -10,9 +10,13 @@ A Home Assistant integration for [Homechart](https://homechart.app) - your house
 - **Household Calendar**: Shows shared events and tasks (not assigned to specific members)
 - **Task Sensors**: Per-member sensors for tasks due today, overdue, and upcoming
 - **Todo Lists**: Manage tasks directly from Home Assistant's todo interface
-- **Recurring Events**: Full support for daily, weekly, and custom recurrence patterns
+- **Recurring Events**: Daily, weekly, monthly and yearly repeats, on the same dates as Homechart
 - **Services**: Add tasks, complete tasks, and add calendar events via automations
 - **Voice Ready**: Perfect for voice assistants - "What's on my calendar today?"
+
+## Requirements
+
+Home Assistant 2026.10 or newer.
 
 ## Installation
 
@@ -20,7 +24,7 @@ A Home Assistant integration for [Homechart](https://homechart.app) - your house
 
 1. Open HACS in Home Assistant
 2. Click the three dots menu → Custom repositories
-3. Add `Add `https://github.com/Huskiefluff/Homechart-HACS` as an Integration` as an Integration
+3. Add `https://github.com/Huskiefluff/Homechart-HACS` as an Integration
 4. Search for "Homechart" and install
 5. Restart Home Assistant
 
@@ -61,7 +65,7 @@ SESSION_ID:TOKEN
 
 **Example:**
 ```
-019b4e1d-d630-79a4-9267-708fd080f79e:019b4e1d-d630-79a9-bf23-49110cff029b
+00000000-0000-7000-8000-000000000001:00000000-0000-7000-8000-000000000002
 ```
 
 ### Adding the Integration
@@ -74,7 +78,9 @@ SESSION_ID:TOKEN
 
 ### Reconfiguring
 
-Need to update your API key or URL? Click the **Configure** button on the integration - no need to delete and re-add!
+Need to update your API key or URL? Open the **⋮** menu of the integration and click **Reconfigure** - no need to delete and re-add!
+
+When Homechart no longer accepts your session, Home Assistant asks you to sign in again by itself.
 
 ## Entities Created
 
@@ -87,7 +93,7 @@ Need to update your API key or URL? Click the **Configure** button on the integr
 
 - Events on member calendars show the member's name: `Bathroom (Huskie)`
 - Tasks appear prefixed with 📋: `📋 Take out trash (Huskie)`
-- Recurring events are fully expanded (daily, weekly, etc.)
+- Recurring events are shown on every date, also far ahead or back
 
 ### Sensors (Per Member)
 
@@ -103,8 +109,11 @@ Each sensor includes attributes with full task details including names, due date
 
 | Entity | Description |
 |--------|-------------|
-| `todo.homechart_tasks` | All tasks (household-wide view) |
-| `todo.homechart_[project]` | One list per Homechart project |
+| `todo.homechart_household_all_tasks` | All tasks (household-wide view) |
+| `todo.homechart_[member]_tasks` | Tasks assigned to that member |
+| `todo.homechart_household_project_[project]` | One list per Homechart project |
+
+Ticking a repeating task moves it to its next date, like in Homechart. Reload the integration to see new projects or members.
 
 ## Services
 
@@ -113,13 +122,13 @@ Each sensor includes attributes with full task details including names, due date
 Add a new task to Homechart.
 
 ```yaml
-service: homechart.add_task
+action: homechart.add_task
 data:
   name: "Take out trash"
   due_date: "2024-01-15"
   details: "Don't forget recycling"
   assignees:
-    - "019480ff-5783-75c8-8358-25e402beadcb"  # Member's authAccountID
+    - "00000000-0000-7000-8000-000000000003"  # Member's authAccountID
 ```
 
 ### `homechart.complete_task`
@@ -127,7 +136,7 @@ data:
 Mark a task as complete.
 
 ```yaml
-service: homechart.complete_task
+action: homechart.complete_task
 data:
   task_id: "abc123-def456"
 ```
@@ -137,15 +146,15 @@ data:
 Add a calendar event.
 
 ```yaml
-service: homechart.add_event
+action: homechart.add_event
 data:
   name: "Doctor Appointment"
   date_start: "2024-01-15"
   time_start: "14:30"
-  duration: 60
+  duration: 60  # Minutes, 60 if not given. Leave out time_start for all day
   location: "123 Main St"
   participants:
-    - "019480ff-5783-75c8-8358-25e402beadcb"  # Member's authAccountID
+    - "00000000-0000-7000-8000-000000000003"  # Member's authAccountID
 ```
 
 ## Options
@@ -196,7 +205,7 @@ This way, if you enable all calendars, each event appears exactly once.
 
 ## Troubleshooting
 
-### "Invalid API key" error
+### "Homechart does not know this session" error
 - Make sure you're using the `ID:TOKEN` format, not just the token
 - The ID and Token are both UUID-format strings
 - Try creating a new session and getting fresh credentials
@@ -214,13 +223,12 @@ This way, if you enable all calendars, each event appears exactly once.
 - Check that you're using the correct URL (include `https://` if applicable)
 - Default is `https://web.homechart.app`
 
-### Reconfigure not working
-- Make sure you have the latest version of the integration
-- The reconfigure flow was added in a recent update
+### "Homechart changed its reply format" error
+- Homechart changed something and this integration needs an update, please open an issue
 
 ## Contributing
 
-Issues and PRs welcome at [github.com/huskie/homechart-ha](Add `https://github.com/Huskiefluff/Homechart-HACS` as an Integration)
+Issues and PRs welcome at [github.com/Huskiefluff/Homechart-HACS](https://github.com/Huskiefluff/Homechart-HACS/issues)
 
 ## License
 

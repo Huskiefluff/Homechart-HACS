@@ -3,12 +3,26 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta, tzinfo, UTC
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 
+from .recurrence import next_due, repeats
+
 _LOGGER = logging.getLogger(__name__)
+
+DAY_MINUTES = 24 * 60
+
+
+def _error_text(response: requests.Response) -> str:
+    """Return the reason Homechart gives for an error."""
+    try:
+        error = response.json()["error"]
+        return str(error.get("details") or error["message"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return response.reason or "no reason given"
 
 
 @dataclass
@@ -46,6 +60,14 @@ class HomechartEvent:
     all_day: bool = True
     recurrence: dict | None = None  # Recurrence info from API
     skip_days: list[date] = field(default_factory=list)  # Dates to skip for recurring
+    time_zone: tzinfo | None = None  # The time zone time_start is in
+
+    @property
+    def days(self) -> int:
+        """Return the number of days an all-day event takes."""
+        if self.date_start and self.date_end and self.date_end > self.date_start:
+            return (self.date_end - self.date_start).days + 1
+        return (self.duration or 0) // DAY_MINUTES + 1
 
 
 @dataclass
@@ -74,44 +96,37 @@ class HomechartAuthError(HomechartApiError):
     """Homechart authentication error."""
 
 
+class HomechartNotFoundError(HomechartApiError):
+    """Homechart did not find the item, or does not know this session."""
+
+
 class HomechartApi:
     """Homechart API client."""
 
-    def __init__(self, url: str, api_key: str) -> None:
+    def __init__(
+        self, url: str, api_key: str, time_zone: tzinfo | None = None
+    ) -> None:
         """Initialize the API client.
-        
-        api_key can be either:
-        - Just the token/key: "019b4e1d-d630-79a9-bf23-49110cff029b"
-        - Or id:key format: "019b4e1d-d630-79a4-9267-708fd080f79e:019b4e1d-d630-79a9-bf23-49110cff029b"
+
+        time_zone is used to turn Homechart's due times into local dates.
+
+        api_key is "ID:TOKEN" or only the token of a Homechart session.
         """
         self._url = url.rstrip("/")
-        self._api_key = api_key
+        self._time_zone = time_zone
+        self._account: dict[str, Any] | None = None
+        self._seen_warnings: set[str] = set()
+
+        session_id, _, session_key = api_key.strip().rpartition(":")
+
         self._session = requests.Session()
-        
-        # Parse if id:key format provided
-        if ":" in api_key:
-            session_id, session_key = api_key.split(":", 1)
-        else:
-            session_id = None
-            session_key = api_key
-        
-        # Homechart uses cookie-based auth
-        # The cookie format appears to be: homechart=<session_id>|<session_key>
-        # Or possibly just the key
-        if session_id:
-            cookie_value = f"{session_id}|{session_key}"
-            self._session.cookies.set("homechart", cookie_value, domain="web.homechart.app")
-            self._session.cookies.set("homechart", cookie_value, domain="homechart.app")
-        
-        # Also try just the key in various formats
-        self._session.cookies.set("homechart", session_key, domain="web.homechart.app")
-        
-        # Try Authorization header as well
-        self._session.headers.update({
-            "Authorization": f"Bearer {session_key}",
-            "x-homechart-key": session_key,
-        })
-        
+        self._session.headers.update(
+            {
+                "Authorization": f"Bearer {session_key}",
+                # Only self-hosted versions before v2026.01 use these
+                "x-homechart-key": session_key,
+            }
+        )
         if session_id:
             self._session.headers["x-homechart-id"] = session_id
 
@@ -143,176 +158,203 @@ class HomechartApi:
             raise HomechartAuthError("Access denied")
 
         if not response.ok:
-            raise HomechartApiError(
-                f"API error: {response.status_code} - {response.text}"
-            )
+            message = f"API error: {response.status_code} - {_error_text(response)}"
+            if response.status_code == 404:
+                raise HomechartNotFoundError(message)
+            raise HomechartApiError(message)
 
-        try:
-            return response.json()
-        except ValueError:
+        if response.status_code == 204 or not response.content:
             return {}
 
-    def test_connection(self) -> bool:
-        """Test the API connection."""
         try:
-            self._request("GET", "/auth/accounts")
-            return True
-        except HomechartApiError:
-            return False
+            reply = response.json()
+        except ValueError as err:
+            raise HomechartApiError(
+                f"{endpoint} did not answer with JSON, is the URL right?"
+            ) from err
+
+        if not isinstance(reply, dict):
+            raise HomechartApiError(f"Unexpected reply from {endpoint}")
+
+        self._log_warnings(reply)
+        return reply
+
+    def _log_warnings(self, reply: dict[str, Any]) -> None:
+        """Log what Homechart warns developers about, each warning once."""
+        data = reply.get("data")
+        for warning in (data.get("warnings") if isinstance(data, dict) else None) or []:
+            if warning not in self._seen_warnings:
+                self._seen_warnings.add(warning)
+                _LOGGER.warning("Homechart says: %s", warning)
+
+    @staticmethod
+    def _items(endpoint: str, reply: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return the items in a reply.
+
+        Homechart answers with {"data": {"value": [...]}} since v2026.01.
+        Older, self-hosted versions answer with {"dataValue": [...]}.
+        Anything else is an error: reading it as "no items" hides that
+        Homechart changed something.
+        """
+        if isinstance(reply.get("data"), dict):
+            items = reply["data"].get("value")
+        elif "dataValue" in reply:
+            items = reply["dataValue"]
+        elif not reply.keys() - {"id"}:
+            items = None  # An answer without any data
+        else:
+            raise HomechartApiError(
+                f"Homechart changed its reply format for {endpoint}, "
+                f"found: {', '.join(sorted(reply))}"
+            )
+
+        if items is None:
+            return []
+        if not isinstance(items, list):
+            raise HomechartApiError(
+                f"Homechart changed its reply format for {endpoint}, "
+                f"found {type(items).__name__} instead of a list"
+            )
+        return items
+
+    def _get_all(self, endpoint: str) -> list[dict[str, Any]]:
+        """Return all items of one kind."""
+        try:
+            return self._items(endpoint, self._request("GET", endpoint))
+        except HomechartNotFoundError:
+            # An unknown session also gets "Item not found": this raises
+            # HomechartAuthError when that is the reason
+            self.get_account()
+            raise
+
+    def get_account(self) -> dict[str, Any]:
+        """Return the account this session belongs to."""
+        endpoint = "/auth/accounts"
+        try:
+            accounts = self._items(endpoint, self._request("GET", endpoint))
+        except HomechartNotFoundError as err:
+            raise HomechartAuthError(
+                "Homechart does not know this session, it may have expired"
+            ) from err
+        self._account = accounts[0] if accounts else {}
+        return self._account
+
+    def _account_id(self) -> str | None:
+        """Return the ID of the account this session belongs to."""
+        account = self._account if self._account is not None else self.get_account()
+        return account.get("id")
+
+    def _owner(self) -> dict[str, Any]:
+        """Return the owner of a new item: the household, if there is one."""
+        account = self._account if self._account is not None else self.get_account()
+        if household := account.get("primaryAuthHouseholdID"):
+            return {"authHouseholdID": household}
+        if account.get("id"):
+            return {"authAccountID": account["id"]}
+        return {}
+
+    def _local(self, value: str) -> datetime | None:
+        """Return a time from Homechart in the local time zone."""
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (AttributeError, ValueError, TypeError):
+            return None
+        if parsed.tzinfo and self._time_zone:
+            return parsed.astimezone(self._time_zone)
+        return parsed
+
+    def _due(self, value: date | str, at: datetime | None = None) -> str:
+        """Return a due date the way Homechart wants it: a time in UTC.
+
+        Midnight means that there is no time. Use the time of `at`, if given.
+        """
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if not isinstance(value, datetime):
+            hour, minute = (at.hour, at.minute) if at else (0, 0)
+            value = datetime(value.year, value.month, value.day, hour, minute)
+        if value.tzinfo is None:
+            value = (
+                value.replace(tzinfo=self._time_zone)
+                if self._time_zone
+                else value.astimezone()
+            )
+        return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _today(self) -> date:
+        """Return the local date."""
+        return datetime.now(self._time_zone).date()
 
     def get_household_members(self) -> list[HomechartHouseholdMember]:
         """Get household members."""
-        data = self._request("GET", "/auth/households")
         members = []
 
-        if isinstance(data, dict) and "dataValue" in data:
-            households = data.get("dataValue", [])
-            if households:
-                # Get members from the first (primary) household
-                for household in households:
-                    member_list = household.get("members", [])
-                    for member in member_list:
-                        # Events use authAccountID for participants
-                        # Tasks use authAccountID for assignees
-                        # So we need to use authAccountID as our primary ID
-                        auth_account_id = member.get("authAccountID", "")
-                        member_id = member.get("id", "")
-                        
-                        _LOGGER.debug(
-                            "Found member: %s with id=%s, authAccountID=%s",
-                            member.get("name"),
-                            member_id,
-                            auth_account_id,
-                        )
-                        
-                        # Use authAccountID as primary since that's what events/tasks use
-                        members.append(
-                            HomechartHouseholdMember(
-                                id=auth_account_id,  # Use authAccountID!
-                                name=member.get("name", "Unknown"),
-                                email=member.get("emailAddress"),
-                            )
-                        )
+        # Events and tasks refer to members by their authAccountID, so that is
+        # the ID to use. Members who have not joined yet do not have one.
+        for household in self._get_all("/auth/households"):
+            for member in household.get("members") or []:
+                if not (account_id := member.get("authAccountID")):
+                    continue
+                if any(known.id == account_id for known in members):
+                    continue
+                members.append(
+                    HomechartHouseholdMember(
+                        id=account_id,
+                        name=member.get("name") or "Unknown",
+                        email=member.get("emailAddress"),
+                    )
+                )
 
         return members
 
     def get_projects(self) -> list[HomechartProject]:
         """Get all projects."""
-        data = self._request("GET", "/plan/projects")
-        projects = []
+        return [
+            HomechartProject(
+                id=item.get("id", ""),
+                name=item.get("name", ""),
+                color=item.get("color"),
+            )
+            for item in self._get_all("/plan/projects")
+        ]
 
-        if isinstance(data, dict) and "dataValue" in data:
-            for item in data.get("dataValue", []):
-                projects.append(
-                    HomechartProject(
-                        id=item.get("id", ""),
-                        name=item.get("name", ""),
-                        color=item.get("color"),
-                    )
-                )
-
-        return projects
-
-    def get_tasks(self) -> list[HomechartTask]:
+    def get_tasks(
+        self, projects: list[HomechartProject] | None = None
+    ) -> list[HomechartTask]:
         """Get all tasks."""
-        data = self._request("GET", "/plan/tasks")
+        if projects is None:
+            projects = self.get_projects()
+        project_names = {p.id: p.name for p in projects}
+
         tasks = []
+        for item in self._get_all("/plan/tasks"):
+            if item.get("template"):
+                continue  # A pattern for new tasks, nothing to do
 
-        # Get projects for name lookup
-        projects = {p.id: p.name for p in self.get_projects()}
+            due = self._local(item["dueDate"]) if item.get("dueDate") else None
+            last_done = (
+                self._local(item["lastDoneDate"]) if item.get("lastDoneDate") else None
+            )
+            project_id = item.get("planProjectID")
 
-        if isinstance(data, dict) and "dataValue" in data:
-            raw_items = data.get("dataValue", [])
-            
-            for item in raw_items:
-                due_date = None
-                if item.get("dueDate"):
-                    try:
-                        due_date = datetime.fromisoformat(
-                            item["dueDate"].replace("Z", "+00:00")
-                        ).date()
-                    except (ValueError, TypeError):
-                        pass
-
-                last_done = None
-                if item.get("lastDoneDate"):
-                    try:
-                        last_done = datetime.fromisoformat(
-                            str(item["lastDoneDate"]).replace("Z", "+00:00")
-                        ).date()
-                    except (ValueError, TypeError):
-                        pass
-
-                project_id = item.get("planProjectID")
-                
-                # Try both 'assignees' and 'participants' - Homechart might use either
-                assignees = item.get("assignees", []) or []
-                if not assignees:
-                    assignees = item.get("participants", []) or []
-                
-                # Also try authHouseholdMembers or similar variations
-                if not assignees:
-                    assignees = item.get("authHouseholdMembers", []) or []
-                
-                # Debug log to see what's in the raw item
-                _LOGGER.debug(
-                    "Task '%s' raw data keys: %s",
-                    item.get("name"),
-                    list(item.keys()),
+            tasks.append(
+                HomechartTask(
+                    id=item.get("id", ""),
+                    name=item.get("name", ""),
+                    details=item.get("details"),
+                    done=item.get("done") or False,
+                    due_date=due.date() if due else None,
+                    assignees=item.get("assignees") or item.get("participants") or [],
+                    tags=item.get("tags") or [],
+                    color=item.get("color"),
+                    project_id=project_id,
+                    project_name=project_names.get(project_id),
+                    last_done_date=last_done.date() if last_done else None,
+                    recurrence=item.get("recurrence"),
                 )
-                _LOGGER.debug(
-                    "Task '%s' assignees=%s, participants=%s",
-                    item.get("name"),
-                    item.get("assignees"),
-                    item.get("participants"),
-                )
-
-                tasks.append(
-                    HomechartTask(
-                        id=item.get("id", ""),
-                        name=item.get("name", ""),
-                        details=item.get("details"),
-                        done=item.get("done", False),
-                        due_date=due_date,
-                        assignees=assignees,
-                        tags=item.get("tags", []) or [],
-                        color=item.get("color"),
-                        project_id=project_id,
-                        project_name=projects.get(project_id) if project_id else None,
-                        last_done_date=last_done,
-                        recurrence=item.get("recurrence"),
-                    )
-                )
+            )
 
         return tasks
-
-    def get_tasks_due_today(self) -> list[HomechartTask]:
-        """Get tasks due today."""
-        today = date.today()
-        return [
-            t
-            for t in self.get_tasks()
-            if t.due_date == today and not t.done
-        ]
-
-    def get_tasks_overdue(self) -> list[HomechartTask]:
-        """Get overdue tasks."""
-        today = date.today()
-        return [
-            t
-            for t in self.get_tasks()
-            if t.due_date and t.due_date < today and not t.done
-        ]
-
-    def get_tasks_upcoming(self, days: int = 7) -> list[HomechartTask]:
-        """Get upcoming tasks within the specified number of days."""
-        today = date.today()
-        end_date = today + timedelta(days=days)
-        return [
-            t
-            for t in self.get_tasks()
-            if t.due_date and today <= t.due_date <= end_date and not t.done
-        ]
 
     def create_task(
         self,
@@ -324,11 +366,13 @@ class HomechartApi:
         tags: list[str] | None = None,
     ) -> HomechartTask:
         """Create a new task."""
-        payload: dict[str, Any] = {"name": name}
+        payload: dict[str, Any] = {"name": name, **self._owner()}
 
         if due_date:
-            due_date_str = due_date.isoformat() if hasattr(due_date, 'isoformat') else str(due_date)
-            payload["dueDate"] = due_date_str
+            try:
+                payload["dueDate"] = self._due(due_date)
+            except ValueError as err:
+                raise HomechartApiError(f"Not a date: {due_date}") from err
         if details:
             payload["details"] = details
         if project_id:
@@ -338,10 +382,10 @@ class HomechartApi:
         if tags:
             payload["tags"] = tags
 
-        data = self._request("POST", "/plan/tasks", data=payload)
-
-        # Parse and return the created task
-        task_data = data.get("dataValue", [{}])[0] if data.get("dataValue") else {}
+        created = self._items(
+            "/plan/tasks", self._request("POST", "/plan/tasks", data=payload)
+        )
+        task_data = created[0] if created else {}
         return HomechartTask(
             id=task_data.get("id", ""),
             name=task_data.get("name", name),
@@ -352,169 +396,175 @@ class HomechartApi:
             project_id=project_id,
         )
 
-    def complete_task(self, task_id: str) -> bool:
-        """Mark a task as complete."""
-        try:
-            # Get the current task first
-            tasks = self.get_tasks()
-            task = next((t for t in tasks if t.id == task_id), None)
+    def complete_task(self, task_id: str) -> None:
+        """Mark a task as complete, or move a repeating task to its next date."""
+        self.update_task(task_id, done=True)
 
-            if not task:
-                _LOGGER.error("Task not found: %s", task_id)
-                return False
-
-            # Update the task to mark as done
-            payload = {
-                "id": task_id,
-                "name": task.name,
-                "done": True,
-            }
-
-            self._request("PUT", f"/plan/tasks/{task_id}", data=payload)
-            return True
-        except HomechartApiError as err:
-            _LOGGER.error("Failed to complete task: %s", err)
-            return False
-
-    def uncomplete_task(self, task_id: str) -> bool:
+    def uncomplete_task(self, task_id: str) -> None:
         """Mark a task as incomplete."""
-        try:
-            tasks = self.get_tasks()
-            task = next((t for t in tasks if t.id == task_id), None)
+        self.update_task(task_id, done=False)
 
-            if not task:
-                _LOGGER.error("Task not found: %s", task_id)
-                return False
+    def update_task(
+        self, task_id: str, *, done: bool | None = None, **changes: Any
+    ) -> None:
+        """Change a task: done, name, details and due_date.
 
-            payload = {
-                "id": task_id,
-                "name": task.name,
-                "done": False,
-            }
+        Homechart replaces the whole task, so everything that does not change
+        has to be sent back as it was. Otherwise it would be lost.
+        """
+        endpoint = f"/plan/tasks/{task_id}"
+        items = self._items(endpoint, self._request("GET", endpoint))
+        if not items or items[0].get("id") != task_id:
+            raise HomechartApiError(f"Task not found: {task_id}")
 
-            self._request("PUT", f"/plan/tasks/{task_id}", data=payload)
-            return True
-        except HomechartApiError as err:
-            _LOGGER.error("Failed to uncomplete task: %s", err)
-            return False
+        task = dict(items[0])
+        task.pop("children", None)
 
-    def delete_task(self, task_id: str) -> bool:
+        if "name" in changes:
+            task["name"] = changes["name"]
+        if "details" in changes:
+            task["details"] = changes["details"] or ""
+        if "due_date" in changes:
+            due = changes["due_date"]
+            old = self._local(task["dueDate"]) if task.get("dueDate") else None
+            task["dueDate"] = self._due(due, old) if due else None
+
+        if done:
+            self._finish(task)
+        elif done is False:
+            task["done"] = False
+
+        self._request("PUT", endpoint, data=task)
+
+    def _finish(self, task: dict[str, Any]) -> None:
+        """Complete a task the way Homechart's own app does."""
+        today = self._today()
+        account_id = self._account_id()
+        rule = task.get("recurrence")
+        due = self._local(task["dueDate"]) if task.get("dueDate") else None
+
+        if repeats(rule) and due is None:
+            raise HomechartApiError(
+                f"{task.get('name')} repeats but has no due date, "
+                "complete it in Homechart"
+            )
+
+        if account_id:
+            task["lastDoneBy"] = account_id
+        task["lastDoneDate"] = today.isoformat()
+
+        if not repeats(rule):
+            task["done"] = True
+            return
+
+        # The next assignee gets the next turn
+        if assignees := task.get("assignees"):
+            turn = task.get("authAccountID")
+            index = assignees.index(turn) + 1 if turn in assignees else 0
+            task["authAccountID"] = assignees[index % len(assignees)]
+
+        created = self._local(task["created"]) if task.get("created") else None
+        current = due.date()
+        if task.get("recurOnDone") and current < today:
+            current = today
+        next_date = next_due(
+            current,
+            created.date() if created else current,
+            today + timedelta(days=1),
+            rule,
+        )
+
+        task["done"] = next_date is None
+        if next_date:
+            task["dueDate"] = self._due(next_date, due)
+
+    def delete_task(self, task_id: str) -> None:
         """Delete a task."""
-        try:
-            self._request("DELETE", f"/plan/tasks/{task_id}")
-            return True
-        except HomechartApiError as err:
-            _LOGGER.error("Failed to delete task: %s", err)
-            return False
+        self._request("DELETE", f"/plan/tasks/{task_id}")
 
-    def get_events(
-        self,
-        start_date: date | None = None,
-        end_date: date | None = None,
-    ) -> list[HomechartEvent]:
-        """Get calendar events."""
-        data = self._request("GET", "/calendar/events")
+    def get_events(self) -> list[HomechartEvent]:
+        """Get all calendar events."""
         events = []
 
-        if isinstance(data, dict) and "dataValue" in data:
-            raw_items = data.get("dataValue", [])
-            
-            for item in raw_items:
-                event_start = None
-                event_end = None
+        for item in self._get_all("/calendar/events"):
+            if not (start := _date(item.get("dateStart"))):
+                continue
 
-                if item.get("dateStart"):
-                    try:
-                        event_start = datetime.fromisoformat(
-                            item["dateStart"].replace("Z", "+00:00")
-                        ).date()
-                    except (ValueError, TypeError):
-                        pass
+            duration = item.get("duration")
+            time_start = item.get("timeStart")
+            whole_days = duration is None or duration % DAY_MINUTES == 0
 
-                if item.get("dateEnd"):
-                    try:
-                        event_end = datetime.fromisoformat(
-                            item["dateEnd"].replace("Z", "+00:00")
-                        ).date()
-                    except (ValueError, TypeError):
-                        pass
-
-                # Filter by date range if provided
-                if start_date and event_start and event_start < start_date:
-                    continue
-                if end_date and event_start and event_start > end_date:
-                    continue
-
-                # Try both 'participants' and 'assignees'
-                participants = item.get("participants", []) or []
-                if not participants:
-                    participants = item.get("assignees", []) or []
-                if not participants:
-                    participants = item.get("authHouseholdMembers", []) or []
-
-                # Debug log
-                _LOGGER.debug(
-                    "Event '%s' raw keys: %s, participants=%s",
-                    item.get("name"),
-                    list(item.keys()),
-                    participants,
+            events.append(
+                HomechartEvent(
+                    id=item.get("id", ""),
+                    name=item.get("name", ""),
+                    details=item.get("details"),
+                    location=item.get("location"),
+                    date_start=start,
+                    date_end=_date(item.get("dateEnd")),
+                    time_start=time_start,
+                    duration=duration,
+                    participants=item.get("participants")
+                    or item.get("assignees")
+                    or item.get("authHouseholdMembers")
+                    or [],
+                    color=item.get("color"),
+                    all_day=not time_start
+                    or not duration
+                    or (whole_days and time_start[:5] == "00:00"),
+                    recurrence=item.get("recurrence"),
+                    skip_days=[d for s in item.get("skipDays") or [] if (d := _date(s))],
+                    time_zone=self._event_time_zone(item.get("timeZone")),
                 )
-
-                # Parse skipDays for recurring events
-                skip_days = []
-                for skip in item.get("skipDays") or []:
-                    try:
-                        skip_days.append(date.fromisoformat(skip))
-                    except (ValueError, TypeError):
-                        pass
-
-                events.append(
-                    HomechartEvent(
-                        id=item.get("id", ""),
-                        name=item.get("name", ""),
-                        details=item.get("details"),
-                        location=item.get("location"),
-                        date_start=event_start,
-                        date_end=event_end,
-                        time_start=item.get("timeStart"),
-                        duration=item.get("duration"),
-                        participants=participants,
-                        color=item.get("color"),
-                        all_day=not bool(item.get("timeStart")),
-                        recurrence=item.get("recurrence"),
-                        skip_days=skip_days,
-                    )
-                )
+            )
 
         return events
+
+    def _event_time_zone(self, name: str | None) -> tzinfo | None:
+        """Return the time zone of an event."""
+        try:
+            return ZoneInfo(name) if name else self._time_zone
+        except (ValueError, OSError, KeyError):
+            return self._time_zone
 
     def create_event(
         self,
         name: str,
         date_start: date | str,
         date_end: date | str | None = None,
-        time_start: str | None = None,
+        time_start: time | str | None = None,
         duration: int | None = None,
         details: str | None = None,
         location: str | None = None,
         participants: list[str] | None = None,
-    ) -> HomechartEvent:
+    ) -> None:
         """Create a calendar event."""
-        # Handle both date objects and strings
-        date_start_str = date_start.isoformat() if hasattr(date_start, 'isoformat') else str(date_start)
-        
+        start = _date(date_start)
+        end = _date(date_end) if date_end else start
+        if not start or not end:
+            raise HomechartApiError(f"Not a date: {date_end if start else date_start}")
+        if end < start:
+            raise HomechartApiError("The event ends before it starts")
+
+        # Homechart has no end date. All-day events start at 00:00, and take 0
+        # minutes, or a full day more for each following day.
+        more_days = (end - start).days * DAY_MINUTES
+        if time_start:
+            at = str(time_start)[:5]  # HH:MM, without seconds
+            minutes = more_days + int(duration or 60)
+        else:
+            at = "00:00"
+            minutes = more_days
+
         payload: dict[str, Any] = {
             "name": name,
-            "dateStart": date_start_str,
+            **self._owner(),
+            "dateStart": start.isoformat(),
+            "timeStart": at,
+            "duration": minutes,
         }
-
-        if date_end:
-            date_end_str = date_end.isoformat() if hasattr(date_end, 'isoformat') else str(date_end)
-            payload["dateEnd"] = date_end_str
-        if time_start:
-            payload["timeStart"] = time_start
-        if duration:
-            payload["duration"] = duration
+        if self._time_zone:
+            payload["timeZone"] = str(self._time_zone)
         if details:
             payload["details"] = details
         if location:
@@ -522,27 +572,16 @@ class HomechartApi:
         if participants:
             payload["participants"] = participants
 
-        data = self._request("POST", "/calendar/events", data=payload)
+        self._request("POST", "/calendar/events", data=payload)
 
-        event_data = data.get("dataValue", [{}])[0] if data.get("dataValue") else {}
-        return HomechartEvent(
-            id=event_data.get("id", ""),
-            name=event_data.get("name", name),
-            details=details,
-            location=location,
-            date_start=date_start,
-            date_end=date_end,
-            time_start=time_start,
-            duration=duration,
-            participants=participants or [],
-            all_day=not bool(time_start),
-        )
 
-    def delete_event(self, event_id: str) -> bool:
-        """Delete a calendar event."""
-        try:
-            self._request("DELETE", f"/calendar/events/{event_id}")
-            return True
-        except HomechartApiError as err:
-            _LOGGER.error("Failed to delete event: %s", err)
-            return False
+def _date(value: date | str | None) -> date | None:
+    """Return a date from Homechart or Home Assistant."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
